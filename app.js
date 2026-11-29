@@ -62,10 +62,13 @@ const state = {
   currentUser: null,
   activeTab: 'dashboard',
   currentWibDateKey: getWibDateKey(new Date()),
+  lastSessionScheduleSignature: '',
 
-  // Data dari 9 Tabel Supabase
+  // Data dari 10 Tabel Supabase
   profiles: [],
   pengaturan: null,
+  mataKuliah: [],
+  hasMataKuliahTable: true,
   sesiAbsensi: [],
   absensi: [],
   pengajuanCuti: [],
@@ -100,6 +103,8 @@ const state = {
     akunSearch: '',
     selectedDiagramStudentId: '',
     selectedKasDiagramStudentId: '',
+    editingMatkulId: '',
+    editingSesiId: '',
     pdfMonth: getWibDateKey(new Date()).slice(0, 7),
     pdfStudentId: '',
     pdfBendaharaId: '',
@@ -259,6 +264,135 @@ function formatDateDdMmYyyy(val) {
   const key = getWibDateKey(d);
   const [y, m, day] = key.split('-');
   return `${day}/${m}/${y}`;
+}
+
+function parseWibLocalDatetime(datetimeStr) {
+  if (!datetimeStr) return new Date(NaN);
+  const s = String(datetimeStr).trim();
+  if (/[Zz]|[+-]\d{2}:\d{2}$/.test(s)) return new Date(s);
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s)) return new Date(`${s}:00+07:00`);
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(s)) return new Date(`${s}+07:00`);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return new Date(`${s}T00:00:00+07:00`);
+  return new Date(s);
+}
+
+function toWibDatetimeLocalValue(date = new Date()) {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jakarta',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  const hh = map.hour === '24' ? '00' : map.hour;
+  return `${map.year}-${map.month}-${map.day}T${hh}:${map.minute}`;
+}
+
+function getWibTimeHm(dateOrIso = new Date()) {
+  const d = dateOrIso instanceof Date ? dateOrIso : new Date(dateOrIso);
+  if (Number.isNaN(d.getTime())) return '-';
+  const formatted = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Jakarta',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(d);
+  return formatted.startsWith('24:') ? `00:${formatted.slice(3)}` : formatted;
+}
+
+function formatCountdownDuration(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '00:00:00';
+  const hrs = Math.floor(ms / 3600000);
+  const mins = Math.floor((ms % 3600000) / 60000);
+  const secs = Math.floor((ms % 60000) / 1000);
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function getSessionStartMs(sesi) {
+  if (!sesi) return NaN;
+  if (sesi.mulai_waktu) {
+    const t = new Date(sesi.mulai_waktu).getTime();
+    if (!Number.isNaN(t)) return t;
+  }
+  if (sesi.tanggal && sesi.jam_mulai) {
+    const hm = String(sesi.jam_mulai).trim().slice(0, 5);
+    const t = parseWibLocalDatetime(`${sesi.tanggal}T${hm}`).getTime();
+    if (!Number.isNaN(t)) return t;
+  }
+  const endMs = new Date(sesi.batas_waktu).getTime();
+  const durasi = Number(sesi.durasi_menit || 0);
+  if (!Number.isNaN(endMs) && durasi > 0) {
+    return endMs - durasi * 60000;
+  }
+  return new Date(sesi.created_at || 0).getTime();
+}
+
+function getSessionScheduleState(sesi, nowMs = Date.now()) {
+  const startMs = getSessionStartMs(sesi);
+  const endMs = new Date(sesi?.batas_waktu).getTime();
+  if (!sesi || !sesi.is_active || Number.isNaN(endMs) || nowMs >= endMs) {
+    return {
+      state: 'closed',
+      isOpen: false,
+      isScheduled: false,
+      isClosed: true,
+      startMs,
+      endMs,
+    };
+  }
+  if (Number.isFinite(startMs) && nowMs < startMs) {
+    return {
+      state: 'scheduled',
+      isOpen: false,
+      isScheduled: true,
+      isClosed: false,
+      startMs,
+      endMs,
+    };
+  }
+  return {
+    state: 'open',
+    isOpen: true,
+    isScheduled: false,
+    isClosed: false,
+    startMs,
+    endMs,
+  };
+}
+
+function getAllSessionsScheduleSignature(nowMs = Date.now()) {
+  return (state.sesiAbsensi || [])
+    .map((s) => `${s.id}:${getSessionScheduleState(s, nowMs).state}`)
+    .join('|');
+}
+
+function compareSessionsPriority(a, b, nowMs = Date.now()) {
+  const sa = getSessionScheduleState(a, nowMs);
+  const sb = getSessionScheduleState(b, nowMs);
+  const rank = { open: 0, scheduled: 1, closed: 2 };
+  const ra = rank[sa.state] ?? 2;
+  const rb = rank[sb.state] ?? 2;
+  if (ra !== rb) return ra - rb;
+
+  if (ra === 0) {
+    const endA = Number.isFinite(sa.endMs) ? sa.endMs : Infinity;
+    const endB = Number.isFinite(sb.endMs) ? sb.endMs : Infinity;
+    if (endA !== endB) return endA - endB;
+  } else if (ra === 1) {
+    const startA = Number.isFinite(sa.startMs) ? sa.startMs : Infinity;
+    const startB = Number.isFinite(sb.startMs) ? sb.startMs : Infinity;
+    if (startA !== startB) return startA - startB;
+  } else {
+    const endA = Number.isFinite(sa.endMs) ? sa.endMs : 0;
+    const endB = Number.isFinite(sb.endMs) ? sb.endMs : 0;
+    if (endA !== endB) return endB - endA;
+  }
+
+  return new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime();
 }
 
 function formatRupiah(num) {
@@ -504,6 +638,7 @@ function createInitialLocalDb() {
       qris_payload: DEFAULT_QRIS_PAYLOAD,
       nominal_kas_default: 10000,
     },
+    mata_kuliah: [],
     sesi_absensi: [],
     absensi: [],
     pengajuan_cuti: [],
@@ -623,6 +758,22 @@ function getLocalDb() {
             });
           }
         });
+        if (!Array.isArray(parsed.mata_kuliah)) {
+          parsed.mata_kuliah = [];
+          dirty = true;
+        }
+        if (!localStorage.getItem('r3s_matkul_seed_purged_v1')) {
+          const seededIds = new Set([
+            '20000000-0000-4000-8000-000000000001',
+            '20000000-0000-4000-8000-000000000002',
+            '20000000-0000-4000-8000-000000000003',
+            '20000000-0000-4000-8000-000000000004',
+          ]);
+          const prevLen = parsed.mata_kuliah.length;
+          parsed.mata_kuliah = parsed.mata_kuliah.filter((m) => !seededIds.has(m.id));
+          if (parsed.mata_kuliah.length !== prevLen) dirty = true;
+          localStorage.setItem('r3s_matkul_seed_purged_v1', '1');
+        }
         if (dirty) saveLocalDb(parsed);
       }
       return parsed;
@@ -649,6 +800,7 @@ const db = {
       const [
         resProfiles,
         resSettings,
+        resMatkul,
         resSesi,
         resAbsen,
         resCuti,
@@ -659,6 +811,7 @@ const db = {
       ] = await Promise.all([
         state.supabase.from('profiles').select('*').order('npm', { ascending: true }),
         state.supabase.from('pengaturan_kelas').select('*').eq('id', 1).maybeSingle(),
+        state.supabase.from('mata_kuliah').select('*').order('mata_kuliah', { ascending: true }),
         state.supabase.from('sesi_absensi').select('*').order('created_at', { ascending: false }),
         state.supabase.from('absensi').select('*').order('waktu_kirim', { ascending: false }),
         state.supabase.from('pengajuan_cuti').select('*').order('created_at', { ascending: false }),
@@ -668,9 +821,16 @@ const db = {
         state.supabase.from('pemberitahuan').select('*').order('created_at', { ascending: false }),
       ]);
 
+      const matkulMissing =
+        Boolean(resMatkul.error) &&
+        (resMatkul.error.code === '42P01' ||
+          resMatkul.error.code === 'PGRST205' ||
+          /mata_kuliah|schema cache|does not exist/i.test(resMatkul.error.message || ''));
+
       const firstErr = [
         resProfiles.error,
         resSettings.error,
+        matkulMissing ? null : resMatkul.error,
         resSesi.error,
         resAbsen.error,
         resCuti.error,
@@ -700,6 +860,8 @@ const db = {
         nominal_kas_default: 10000,
       };
       state.pengaturan = normalizePengaturanQrisDefaults(state.pengaturan);
+      state.hasMataKuliahTable = !matkulMissing;
+      state.mataKuliah = matkulMissing ? [] : resMatkul.data || [];
       state.sesiAbsensi = resSesi.data || [];
       state.absensi = resAbsen.data || [];
       state.pengajuanCuti = resCuti.data || [];
@@ -714,6 +876,8 @@ const db = {
     const local = getLocalDb();
     state.profiles = local.profiles || [];
     state.pengaturan = normalizePengaturanQrisDefaults(local.pengaturan_kelas);
+    state.hasMataKuliahTable = true;
+    state.mataKuliah = local.mata_kuliah || [];
     state.sesiAbsensi = local.sesi_absensi || [];
     state.absensi = local.absensi || [];
     state.pengajuanCuti = local.pengajuan_cuti || [];
@@ -1056,20 +1220,60 @@ function startGlobalClocks() {
       }
     }
 
-    // Perbarui hitung mundur semua sesi mata kuliah aktif secara langsung
+    // Perbarui hitung mundur semua sesi mata kuliah (terjadwal / aktif / ditutup) secara langsung
+    let scheduleStateChangedInDom = false;
+    const nowMs = now.getTime();
     document.querySelectorAll('[data-deadline-iso]').forEach((el) => {
       const deadline = new Date(el.getAttribute('data-deadline-iso')).getTime();
-      const diff = deadline - now.getTime();
-      if (diff <= 0) {
+      const startIso = el.getAttribute('data-start-iso');
+      const start = startIso ? new Date(startIso).getTime() : NaN;
+      const isActiveFlag = el.getAttribute('data-active-flag') !== 'false';
+      const prevState = el.getAttribute('data-session-state') || '';
+
+      let curState = 'open';
+      if (!isActiveFlag || Number.isNaN(deadline) || nowMs >= deadline) {
+        curState = 'closed';
+      } else if (Number.isFinite(start) && nowMs < start) {
+        curState = 'scheduled';
+      }
+
+      if (prevState && prevState !== curState) {
+        scheduleStateChangedInDom = true;
+      }
+
+      if (curState === 'closed') {
         el.textContent = 'Sesi Ditutup';
+        el.classList.remove('is-scheduled');
         el.classList.add('text-danger');
+      } else if (curState === 'scheduled') {
+        el.textContent = formatCountdownDuration(start - nowMs);
+        el.classList.remove('text-danger');
+        el.classList.add('is-scheduled');
       } else {
-        const hrs = Math.floor(diff / 3600000);
-        const mins = Math.floor((diff % 3600000) / 60000);
-        const secs = Math.floor((diff % 60000) / 1000);
-        el.textContent = `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+        el.textContent = formatCountdownDuration(deadline - nowMs);
+        el.classList.remove('text-danger', 'is-scheduled');
       }
     });
+
+    const newScheduleSig = getAllSessionsScheduleSignature(nowMs);
+    const sigChanged =
+      Boolean(state.lastSessionScheduleSignature) &&
+      newScheduleSig !== state.lastSessionScheduleSignature;
+    state.lastSessionScheduleSignature = newScheduleSig;
+
+    if ((scheduleStateChangedInDom || sigChanged) && state.currentUser) {
+      if (['dashboard', 'absensi', 'buka_sesi'].includes(state.activeTab)) {
+        const activeEl = document.activeElement;
+        const isEditingForm =
+          state.activeTab === 'buka_sesi' &&
+          activeEl &&
+          ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
+        const camModalOpen = !document.getElementById('modal-camera')?.classList.contains('hidden');
+        if (!isEditingForm && !camModalOpen) {
+          renderActiveTab();
+        }
+      }
+    }
   };
   tick();
   setInterval(tick, 1000);
@@ -1701,8 +1905,12 @@ function renderDashboardView() {
           .join('');
 
   const activities = buildTodayActivities24h();
+  const nowDashMs = Date.now();
   const activeSessionsList = state.sesiAbsensi.filter(
-    (s) => s.is_active && new Date(s.batas_waktu).getTime() > Date.now()
+    (s) => getSessionScheduleState(s, nowDashMs).isOpen
+  );
+  const scheduledSessionsList = state.sesiAbsensi.filter(
+    (s) => getSessionScheduleState(s, nowDashMs).isScheduled
   );
   const activeSessionsCount = activeSessionsList.length;
   const activeSessionCourseNames = activeSessionsList.map(
@@ -1778,6 +1986,8 @@ function renderDashboardView() {
           ${
             activeSessionCourseNames.length > 0
               ? `Mata Kuliah: ${escapeHtml(activeSessionCourseNames.join(', '))}`
+              : scheduledSessionsList.length > 0
+              ? `${scheduledSessionsList.length} sesi terjadwal menunggu jam buka otomatis`
               : 'Belum ada mata kuliah yang sedang berlangsung'
           }
         </div>
@@ -1992,6 +2202,26 @@ function syncCameraOrientationUi() {
 }
 
 function openAttendanceCameraModal(mode, context) {
+  if (mode === 'self' || mode === 'daring') {
+    const sesi = state.sesiAbsensi.find((s) => s.id === context?.sesiId);
+    const sched = getSessionScheduleState(sesi);
+    if (!sched.isOpen) {
+      if (sched.isScheduled) {
+        showToast(
+          `Absensi belum dibuka. Sesi "${sesi?.mata_kuliah || context?.mata_kuliah || ''}" akan terbuka otomatis pada ${formatWibShort(new Date(sched.startMs).toISOString())}.`,
+          'warning'
+        );
+      } else {
+        showToast(
+          `Sesi "${sesi?.mata_kuliah || context?.mata_kuliah || ''}" sudah ditutup otomatis sesuai jadwal.`,
+          'danger'
+        );
+      }
+      renderActiveTab();
+      return;
+    }
+  }
+
   state.cameraMode = mode;
   state.cameraContext = context;
   state.cameraFacingMode = 'user';
@@ -2338,6 +2568,18 @@ async function submitCapturedAttendance() {
 
     if (state.cameraMode === 'self' || state.cameraMode === 'daring') {
       const sesi = state.sesiAbsensi.find((s) => s.id === state.cameraContext.sesiId);
+      const sched = getSessionScheduleState(sesi);
+      if (!sched.isOpen) {
+        showToast(
+          sched.isScheduled
+            ? `Sesi absensi belum dibuka. Terbuka otomatis pada ${formatWibShort(new Date(sched.startMs).toISOString())}.`
+            : 'Waktu absensi telah habis dan sesi sudah ditutup otomatis.',
+          sched.isScheduled ? 'warning' : 'danger'
+        );
+        closeModal('modal-camera');
+        renderActiveTab();
+        return;
+      }
       const isDaring = state.cameraMode === 'daring';
       const platform = document.getElementById('daring-platform')?.value || 'Zoom Meeting';
       const noteExtra = document.getElementById('daring-catatan')?.value.trim() || '';
@@ -2595,7 +2837,7 @@ function openDetailAbsenModal(absenId, sesiId) {
 function renderMahasiswaAbsensiView() {
   const u = state.currentUser;
   const nowMs = Date.now();
-  const sesiSorted = [...state.sesiAbsensi].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+  const sesiSorted = [...state.sesiAbsensi].sort((a, b) => compareSessionsPriority(a, b, nowMs));
   const sesiMap = Object.fromEntries(state.sesiAbsensi.map((s) => [s.id, s]));
   const myHistory = state.absensi.filter((a) => a.user_id === u.id);
 
@@ -2603,9 +2845,10 @@ function renderMahasiswaAbsensiView() {
   const statusMatkul = state.filters.matkulStatus || 'Semua';
 
   const filteredSesi = sesiSorted.filter((sesi) => {
-    const isOpen = sesi.is_active && new Date(sesi.batas_waktu).getTime() > nowMs;
-    if (statusMatkul === 'Dibuka' && !isOpen) return false;
-    if (statusMatkul === 'Ditutup' && isOpen) return false;
+    const sched = getSessionScheduleState(sesi, nowMs);
+    if (statusMatkul === 'Dibuka' && !sched.isOpen) return false;
+    if (statusMatkul === 'Terjadwal' && !sched.isScheduled) return false;
+    if (statusMatkul === 'Ditutup' && !sched.isClosed) return false;
     if (!qMatkul) return true;
     const pjMatkul = resolveSessionPjMatkulName(sesi);
     const searchable = `${sesi.mata_kuliah || ''} ${sesi.dosen || ''} ${pjMatkul} ${sesi.mode_kuliah || ''} pertemuan ${sesi.pertemuan_ke || ''}`.toLowerCase();
@@ -2639,6 +2882,7 @@ function renderMahasiswaAbsensiView() {
         <select id="filter-mahasiswa-matkul-status" aria-label="Filter status sesi">
           <option value="Semua" ${statusMatkul === 'Semua' ? 'selected' : ''}>Semua Status Sesi</option>
           <option value="Dibuka" ${statusMatkul === 'Dibuka' ? 'selected' : ''}>Sesi Dibuka</option>
+          <option value="Terjadwal" ${statusMatkul === 'Terjadwal' ? 'selected' : ''}>Terjadwal (Belum Dibuka)</option>
           <option value="Ditutup" ${statusMatkul === 'Ditutup' ? 'selected' : ''}>Sesi Ditutup</option>
         </select>
         <span class="status-tag tag-info tabular-nums">${filteredSesi.length}/${sesiSorted.length} Sesi</span>
@@ -2653,26 +2897,41 @@ function renderMahasiswaAbsensiView() {
           ? `<div class="card glass-panel"><p class="meta-line">Tidak ada mata kuliah yang cocok dengan pencarian "${escapeHtml(state.filters.matkulSearch || statusMatkul)}".</p></div>`
           : filteredSesi
               .map((sesi) => {
-                const isOpen = sesi.is_active && new Date(sesi.batas_waktu).getTime() > nowMs;
+                const sched = getSessionScheduleState(sesi, nowMs);
+                const startIso = Number.isFinite(sched.startMs) ? new Date(sched.startMs).toISOString() : '';
                 const myRecord = state.absensi.find(
                   (a) => a.sesi_id === sesi.id && a.user_id === u.id
                 );
-                const canAttend = isOpen && (!myRecord || myRecord.status_verifikasi === 'Belum Absen!' || myRecord.status_verifikasi === 'Ditolak');
+                const canAttend =
+                  sched.isOpen &&
+                  (!myRecord || myRecord.status_verifikasi === 'Belum Absen!' || myRecord.status_verifikasi === 'Ditolak');
                 const modeKuliah = sesi.mode_kuliah || 'Luring';
-                const pjDisplay = myRecord?.pj_nama || sesi.pj_nama || '-';
+                const statusTagCls = sched.isOpen ? 'tag-success' : sched.isScheduled ? 'tag-warning' : 'tag-danger';
+                const statusLabel = sched.isOpen ? 'Sesi Dibuka' : sched.isScheduled ? 'Terjadwal' : 'Sesi Ditutup';
+                const jadwalDateText = formatDateDdMmYyyy(
+                  sesi.tanggal || getWibDateKey(new Date(sched.startMs || sesi.created_at))
+                );
+                const jadwalJamText = `${getWibTimeHm(sched.startMs)} – ${getWibTimeHm(sched.endMs)} WIB`;
+                const countdownTitle = sched.isScheduled ? 'Otomatis Dibuka Dalam' : 'Sisa Waktu Absensi';
+                const initialCountdownText = sched.isClosed
+                  ? 'Sesi Ditutup'
+                  : sched.isScheduled
+                  ? formatCountdownDuration(sched.startMs - nowMs)
+                  : formatCountdownDuration(sched.endMs - nowMs);
 
                 return `
-                  <div class="session-card ${isOpen ? '' : 'locked'}">
+                  <div class="session-card ${sched.isOpen ? '' : 'locked'}">
                     <div>
                       <div class="form-row-between" style="margin-bottom:8px;gap:6px;flex-wrap:wrap;">
                         <span class="meta-line">Pertemuan ke-${sesi.pertemuan_ke} · ${escapeHtml(modeKuliah)}</span>
-                        <span class="status-tag ${isOpen ? 'tag-success' : 'tag-danger'}">
-                          ${isOpen ? 'Sesi Dibuka' : 'Sesi Ditutup'}
+                        <span class="status-tag ${statusTagCls}">
+                          ${statusLabel}
                         </span>
                       </div>
                       <h3>${escapeHtml(sesi.mata_kuliah)}</h3>
                       <p class="meta-line" style="margin-top:4px;">Dosen: ${escapeHtml(sesi.dosen)}</p>
                       <p class="meta-line" style="margin-top:2px;">PJ Mata Kuliah: <strong>${escapeHtml(resolveSessionPjMatkulName(sesi))}</strong></p>
+                      <p class="meta-line" style="margin-top:2px;">Jadwal: <strong class="tabular-nums">${escapeHtml(jadwalDateText)} · ${escapeHtml(jadwalJamText)}</strong></p>
                       ${
                         sesi.link_daring
                           ? `<div class="daring-link-callout">
@@ -2687,9 +2946,16 @@ function renderMahasiswaAbsensiView() {
                     </div>
 
                     <div>
-                      <span class="meta-line">Sisa Waktu Absensi</span>
-                      <div class="session-countdown" data-deadline-iso="${escapeHtml(sesi.batas_waktu)}">
-                        ${isOpen ? 'Menghitung...' : 'Sesi Ditutup'}
+                      <span class="meta-line">${countdownTitle}</span>
+                      <div
+                        class="session-countdown ${sched.isScheduled ? 'is-scheduled' : sched.isClosed ? 'text-danger' : ''}"
+                        data-sesi-id="${sesi.id}"
+                        data-start-iso="${escapeHtml(startIso)}"
+                        data-deadline-iso="${escapeHtml(sesi.batas_waktu)}"
+                        data-active-flag="${sesi.is_active ? 'true' : 'false'}"
+                        data-session-state="${sched.state}"
+                      >
+                        ${initialCountdownText}
                       </div>
                     </div>
 
@@ -2722,7 +2988,13 @@ function renderMahasiswaAbsensiView() {
                             </button>
                           `
                           : `<button type="button" class="btn btn-secondary btn-sm" disabled>
-                              ${myRecord && myRecord.status_verifikasi !== 'Belum Absen!' ? 'Sudah Mengirim Absen' : 'Belum Waktunya / Tutup'}
+                              ${
+                                myRecord && myRecord.status_verifikasi !== 'Belum Absen!'
+                                  ? 'Sudah Mengirim Absen'
+                                  : sched.isScheduled
+                                  ? `Dibuka ${getWibTimeHm(sched.startMs)} WIB`
+                                  : 'Sesi Ditutup'
+                              }
                             </button>`
                       }
                       ${
@@ -3942,14 +4214,24 @@ function bindProfilEvents() {
 // ----------------------------------------------------------------------------
 // 13. VIEW KETUA KELAS & ADMIN: BUKA SESI, VERIFIKASI, MANUAL PJ, RIWAYAT & CUTI
 // ----------------------------------------------------------------------------
-const DEFAULT_MATKUL_CATALOG = [
-  { mata_kuliah: 'Pemrograman Web Lanjut', dosen: 'Dr. Hendra Kusuma, M.Kom.', sks: 3 },
-  { mata_kuliah: 'Basis Data Terdistribusi', dosen: 'Ir. Maya Putri, M.T.', sks: 3 },
-  { mata_kuliah: 'Rekayasa Perangkat Lunak', dosen: 'Budi Santoso, M.Kom.', sks: 2 },
-  { mata_kuliah: 'Jaringan Komputer', dosen: 'Ahmad Fauzi, S.T., M.Kom.', sks: 2 },
-  { mata_kuliah: 'Kecerdasan Buatan', dosen: 'Dr. Ratna Sari, M.Kom.', sks: 3 },
-  { mata_kuliah: 'Sistem Operasi', dosen: 'Eko Prasetyo, M.T.', sks: 2 },
-];
+const DEFAULT_MATKUL_CATALOG = [];
+
+function resolveCatalogPjMatkul(item) {
+  const pjList = state.profiles.filter((p) => p.role === 'pj_matkul');
+  if (item?.pj_matkul_id) {
+    const byId = pjList.find((p) => p.id === item.pj_matkul_id);
+    if (byId) return { id: byId.id, nama: byId.nama_lengkap };
+  }
+  if (item?.pj_matkul_nama) {
+    const byName = pjList.find(
+      (p) => p.nama_lengkap.toLowerCase() === String(item.pj_matkul_nama).trim().toLowerCase()
+    );
+    if (byName) return { id: byName.id, nama: byName.nama_lengkap };
+    return { id: item.pj_matkul_id || '', nama: item.pj_matkul_nama };
+  }
+  const fallback = pjList[0];
+  return { id: fallback?.id || '', nama: fallback?.nama_lengkap || '' };
+}
 
 function resolveSessionPjMatkulName(sesi) {
   if (!sesi) return '-';
@@ -4001,37 +4283,100 @@ function getMatkulCatalog() {
   const defaultPj = state.profiles.find((p) => p.role === 'pj_matkul');
   const hiddenSet = getHiddenMatkulSet();
   const map = new Map();
-  DEFAULT_MATKUL_CATALOG.forEach((m) => {
-    const key = m.mata_kuliah.toLowerCase();
-    if (!hiddenSet.has(key)) {
+
+  // 1. Prioritas utama: tabel `mata_kuliah` di Supabase (atau local DB)
+  if (state.hasMataKuliahTable && Array.isArray(state.mataKuliah)) {
+    state.mataKuliah.forEach((m) => {
+      if (!m?.mata_kuliah) return;
+      const key = String(m.mata_kuliah).trim().toLowerCase();
+      const pj = resolveCatalogPjMatkul(m);
       map.set(key, {
-        ...m,
-        pj_matkul_id: defaultPj?.id || '',
-        pj_matkul_nama: defaultPj?.nama_lengkap || '',
-        is_default: true,
+        id: m.id,
+        mata_kuliah: String(m.mata_kuliah).trim(),
+        dosen: String(m.dosen || '').trim(),
+        sks: Number(m.sks || 2),
+        pj_matkul_id: pj.id,
+        pj_matkul_nama: pj.nama,
+        from_db: true,
       });
-    }
-  });
+    });
+  } else {
+    // Fallback jika tabel `mata_kuliah` belum dibuat di SQL Editor Supabase
+    DEFAULT_MATKUL_CATALOG.forEach((m) => {
+      const key = m.mata_kuliah.toLowerCase();
+      if (!hiddenSet.has(key)) {
+        map.set(key, {
+          ...m,
+          id: '',
+          pj_matkul_id: defaultPj?.id || '',
+          pj_matkul_nama: defaultPj?.nama_lengkap || '',
+          is_default: true,
+        });
+      }
+    });
+  }
+
+  // 2. Sinkronisasi tambahan dari histori sesi_absensi jika ada matkul lama yang belum masuk katalog
   state.sesiAbsensi.forEach((s) => {
     if (s.mata_kuliah && s.dosen) {
-      const existing = map.get(s.mata_kuliah.toLowerCase());
-      const validPj = state.profiles.find(
-        (p) =>
-          p.role === 'pj_matkul' &&
-          (p.id === s.pj_matkul_id ||
-            (s.pj_matkul_nama && p.nama_lengkap.toLowerCase() === String(s.pj_matkul_nama).toLowerCase()))
-      );
-      map.set(s.mata_kuliah.toLowerCase(), {
-        mata_kuliah: s.mata_kuliah,
-        dosen: s.dosen,
+      const key = String(s.mata_kuliah).trim().toLowerCase();
+      const existing = map.get(key);
+      if (existing && existing.from_db) return;
+      if (!existing && state.hasMataKuliahTable && hiddenSet.has(key)) return;
+      const pj = resolveCatalogPjMatkul(s);
+      map.set(key, {
+        id: existing?.id || '',
+        mata_kuliah: String(s.mata_kuliah).trim(),
+        dosen: String(s.dosen).trim(),
         sks: Number(s.sks || 2),
-        pj_matkul_id: validPj?.id || existing?.pj_matkul_id || '',
-        pj_matkul_nama: validPj?.nama_lengkap || existing?.pj_matkul_nama || '',
+        pj_matkul_id: pj.id || existing?.pj_matkul_id || '',
+        pj_matkul_nama: pj.nama || existing?.pj_matkul_nama || '',
         is_default: Boolean(existing?.is_default),
+        from_db: Boolean(existing?.from_db),
       });
     }
   });
+
   return Array.from(map.values());
+}
+
+async function upsertMataKuliahRecord({ id = '', mata_kuliah, dosen, pj_matkul_id, pj_matkul_nama, sks }) {
+  const cleanName = String(mata_kuliah || '').trim();
+  const cleanDosen = String(dosen || '').trim();
+  const cleanSks = Math.min(6, Math.max(1, Number(sks || 2)));
+  if (!cleanName || !cleanDosen) {
+    throw new Error('Nama mata kuliah dan dosen pengampu wajib diisi.');
+  }
+  if (state.mode === 'supabase' && !state.hasMataKuliahTable) {
+    return null;
+  }
+
+  const existingById = id ? state.mataKuliah.find((m) => m.id === id) : null;
+  const existingByName = state.mataKuliah.find(
+    (m) => String(m.mata_kuliah || '').trim().toLowerCase() === cleanName.toLowerCase()
+  );
+  const target = existingById || existingByName;
+
+  const payload = {
+    mata_kuliah: cleanName,
+    dosen: cleanDosen,
+    pj_matkul_id: pj_matkul_id || null,
+    pj_matkul_nama: String(pj_matkul_nama || '').trim(),
+    sks: cleanSks,
+  };
+
+  unhideMatkulInCatalog(cleanName);
+
+  if (target?.id) {
+    const res = await db.update('mata_kuliah', target.id, payload);
+    return res?.[0] || target;
+  }
+
+  const res = await db.insert('mata_kuliah', {
+    ...payload,
+    created_by: state.currentUser?.id || null,
+  });
+  return res?.[0] || null;
 }
 
 function getPjProfiles() {
@@ -4079,12 +4424,13 @@ function renderPjSelectOptions(selectedId = '') {
     .join('');
 }
 
-function getMatkulPertemuanStats(namaMatkul, sesiList = state.sesiAbsensi) {
+function getMatkulPertemuanStats(namaMatkul, sesiList = state.sesiAbsensi, excludeSesiId = '') {
   const key = String(namaMatkul || '').trim().toLowerCase();
   if (!key) return { maxPertemuan: 0, minNextPertemuan: 1, usedNumbers: [] };
   const usedSet = new Set();
   let maxPertemuan = 0;
   (sesiList || []).forEach((s) => {
+    if (excludeSesiId && s.id === excludeSesiId) return;
     if (String(s.mata_kuliah || '').trim().toLowerCase() === key) {
       const p = Number(s.pertemuan_ke || 0);
       if (Number.isInteger(p) && p > 0) {
@@ -4116,15 +4462,49 @@ function renderBukaSesiView() {
     hour12: false,
   }).format(new Date());
 
-  const initSks = Number(firstMatkul.sks || 2);
-  const initDurasi = initSks * 50;
-  const initMaxPertemuan = getMaxPertemuanForMatkul(firstMatkul.mata_kuliah);
-  const initNextPertemuan = initMaxPertemuan + 1;
-  const sortedSesi = [...state.sesiAbsensi].sort((a, b) => {
-    const da = String(a.tanggal || getWibDateKey(new Date(a.created_at || 0)));
-    const dbDate = String(b.tanggal || getWibDateKey(new Date(b.created_at || 0)));
-    return dbDate.localeCompare(da) || new Date(b.created_at || 0) - new Date(a.created_at || 0);
-  });
+  const editingSesi = state.filters.editingSesiId
+    ? state.sesiAbsensi.find((s) => s.id === state.filters.editingSesiId) || null
+    : null;
+  if (state.filters.editingSesiId && !editingSesi) {
+    state.filters.editingSesiId = '';
+  }
+  const isEditingSesi = Boolean(editingSesi);
+  const editingSched = editingSesi ? getSessionScheduleState(editingSesi) : null;
+
+  const formMatkul = editingSesi ? editingSesi.mata_kuliah || '' : firstMatkul.mata_kuliah;
+  const formDosen = editingSesi ? editingSesi.dosen || '' : firstMatkul.dosen;
+  const formSks = Number(editingSesi ? editingSesi.sks || 2 : firstMatkul.sks || 2);
+  const formDurasi = Number(editingSesi ? editingSesi.durasi_menit || formSks * 50 : formSks * 50);
+  const formPjId = editingSesi ? editingSesi.pj_matkul_id || '' : firstMatkul.pj_matkul_id || '';
+  const formPjNama = editingSesi ? editingSesi.pj_matkul_nama || '' : firstMatkul.pj_matkul_nama || '';
+  const formTanggal = editingSesi
+    ? editingSesi.tanggal || getWibDateKey(new Date(editingSched.startMs || editingSesi.created_at))
+    : todayDate;
+  const formJamMulai = editingSesi ? getWibTimeHm(editingSched.startMs) : wibTimeParts;
+  const formJamSelesai = editingSesi
+    ? getWibTimeHm(editingSched.endMs)
+    : getWibTimeHm(new Date(Date.now() + formDurasi * 60000));
+  const formBatasValue =
+    editingSesi && Number.isFinite(editingSched.endMs)
+      ? toWibDatetimeLocalValue(new Date(editingSched.endMs))
+      : '';
+  const formMode = editingSesi ? editingSesi.mode_kuliah || 'Luring' : 'Luring';
+  const formLinkDaring = editingSesi ? editingSesi.link_daring || '' : '';
+
+  const matchedCatalogIdx = editingSesi
+    ? catalog.findIndex(
+        (m) => m.mata_kuliah.trim().toLowerCase() === String(editingSesi.mata_kuliah || '').trim().toLowerCase()
+      )
+    : catalog.length > 0
+    ? 0
+    : -1;
+
+  const initStats = getMatkulPertemuanStats(formMatkul, state.sesiAbsensi, editingSesi?.id || '');
+  const initMaxPertemuan = initStats.maxPertemuan;
+  const initNextPertemuan = initStats.minNextPertemuan;
+  const formPertemuan = editingSesi ? Number(editingSesi.pertemuan_ke || 1) : initNextPertemuan;
+  const nowSesiMs = Date.now();
+  const sortedSesi = [...state.sesiAbsensi].sort((a, b) => compareSessionsPriority(a, b, nowSesiMs));
 
   const qSesiMatkul = (state.filters.sesiMatkulSearch || '').trim().toLowerCase();
   const filteredSesi = sortedSesi.filter((s) => {
@@ -4137,7 +4517,7 @@ function renderBukaSesiView() {
   const qKatalogMatkul = (state.filters.katalogMatkulSearch || '').trim().toLowerCase();
   const filteredCatalog = catalog.filter((m) => {
     if (!qKatalogMatkul) return true;
-    const searchable = `${m.mata_kuliah || ''} ${m.dosen || ''} ${m.sks || ''} sks`.toLowerCase();
+    const searchable = `${m.mata_kuliah || ''} ${m.dosen || ''} ${m.pj_matkul_nama || ''} ${m.sks || ''} sks`.toLowerCase();
     return searchable.includes(qKatalogMatkul);
   });
 
@@ -4153,11 +4533,23 @@ function renderBukaSesiView() {
       <div class="card glass-panel">
         <div class="card-header">
           <div>
-            <h3>Buat Sesi Absensi Baru</h3>
-            <span class="meta-line">Nama mata kuliah, dosen, dan SKS otomatis terkunci saat memilih dari katalog</span>
+            <h3>${isEditingSesi ? 'Edit Sesi Absensi' : 'Buat Sesi Absensi Baru'}</h3>
+            <span class="meta-line">
+              ${
+                isEditingSesi
+                  ? 'Perbarui jadwal buka/tutup otomatis, SKS, PJ mata kuliah, pertemuan, atau mode perkuliahan'
+                  : 'Nama mata kuliah, dosen, dan SKS otomatis terkunci saat memilih dari katalog'
+              }
+            </span>
           </div>
+          ${
+            isEditingSesi
+              ? '<span class="status-tag tag-warning">Mode Edit</span>'
+              : ''
+          }
         </div>
         <form id="form-buka-sesi">
+          <input type="hidden" id="sesi-edit-id" value="${escapeHtml(editingSesi?.id || '')}" />
           <div class="field-group">
             <label for="sesi-matkul-preset">Pilih Mata Kuliah (Otomatis Isi &amp; Kunci Mata Kuliah, Dosen, SKS)</label>
             <div class="input-with-btn">
@@ -4165,16 +4557,16 @@ function renderBukaSesiView() {
                 ${catalog
                   .map(
                     (m, idx) =>
-                      `<option value="${idx}" data-matkul="${escapeHtml(m.mata_kuliah)}" data-dosen="${escapeHtml(m.dosen)}" data-sks="${m.sks}" data-pj-matkul-id="${escapeHtml(m.pj_matkul_id || '')}" data-pj-matkul-nama="${escapeHtml(m.pj_matkul_nama || '')}">${escapeHtml(m.mata_kuliah)} — ${escapeHtml(m.dosen)} (${m.sks} SKS)</option>`
+                      `<option value="${idx}" ${idx === matchedCatalogIdx ? 'selected' : ''} data-id="${escapeHtml(m.id || '')}" data-matkul="${escapeHtml(m.mata_kuliah)}" data-dosen="${escapeHtml(m.dosen)}" data-sks="${m.sks}" data-pj-matkul-id="${escapeHtml(m.pj_matkul_id || '')}" data-pj-matkul-nama="${escapeHtml(m.pj_matkul_nama || '')}">${escapeHtml(m.mata_kuliah)} — ${escapeHtml(m.dosen)} (${m.sks} SKS)</option>`
                   )
                   .join('')}
-                <option value="custom" ${catalog.length === 0 ? 'selected' : ''}>-- Masukkan Mata Kuliah &amp; Dosen Baru --</option>
+                <option value="custom" ${matchedCatalogIdx === -1 ? 'selected' : ''}>-- Masukkan Mata Kuliah &amp; Dosen Baru --</option>
               </select>
               <button
                 type="button"
                 id="btn-delete-matkul-preset"
                 class="btn btn-danger-soft btn-sm"
-                ${catalog.length === 0 ? 'disabled' : ''}
+                ${matchedCatalogIdx === -1 ? 'disabled' : ''}
                 title="Hapus mata kuliah yang dipilih dari daftar"
               >
                 Hapus
@@ -4185,18 +4577,18 @@ function renderBukaSesiView() {
           <div class="grid-2" style="margin-bottom:0;">
             <div class="field-group">
               <label for="sesi-matkul">Nama Mata Kuliah</label>
-              <input type="text" id="sesi-matkul" class="input-locked" value="${escapeHtml(firstMatkul.mata_kuliah)}" placeholder="Masukkan nama mata kuliah" readonly required />
+              <input type="text" id="sesi-matkul" class="input-locked" value="${escapeHtml(formMatkul)}" placeholder="Masukkan nama mata kuliah" readonly required />
             </div>
             <div class="field-group">
               <label for="sesi-dosen">Dosen Pengampu</label>
-              <input type="text" id="sesi-dosen" class="input-locked" value="${escapeHtml(firstMatkul.dosen)}" placeholder="Masukkan nama dosen" readonly required />
+              <input type="text" id="sesi-dosen" class="input-locked" value="${escapeHtml(formDosen)}" placeholder="Masukkan nama dosen" readonly required />
             </div>
           </div>
 
           <div class="field-group">
             <label for="sesi-pj-matkul">Penanggung Jawab Mata Kuliah (Khusus Label PJ Mata Kuliah)</label>
             <select id="sesi-pj-matkul" required>
-              ${renderPjMatkulSelectOptions(firstMatkul.pj_matkul_id, firstMatkul.pj_matkul_nama)}
+              ${renderPjMatkulSelectOptions(formPjId, formPjNama)}
             </select>
             ${
               pjMatkulList.length === 0
@@ -4205,14 +4597,10 @@ function renderBukaSesiView() {
             }
           </div>
 
-          <div class="grid-3" style="margin-bottom:0;">
+          <div class="grid-2" style="margin-bottom:0;">
             <div class="field-group">
               <label for="sesi-tanggal">Tanggal Kuliah</label>
-              <input type="date" id="sesi-tanggal" value="${todayDate}" required />
-            </div>
-            <div class="field-group">
-              <label for="sesi-jam-mulai">Jam Mulai (WIB)</label>
-              <input type="time" id="sesi-jam-mulai" value="${wibTimeParts}" required />
+              <input type="date" id="sesi-tanggal" value="${escapeHtml(formTanggal)}" required />
             </div>
             <div class="field-group">
               <label for="sesi-sks">Jumlah SKS (50 mnt/SKS)</label>
@@ -4220,20 +4608,31 @@ function renderBukaSesiView() {
                 ${[1, 2, 3, 4, 5, 6]
                   .map(
                     (n) =>
-                      `<option value="${n}" ${n === initSks ? 'selected' : ''}>${n} SKS (${n * 50} menit)</option>`
+                      `<option value="${n}" ${n === formSks ? 'selected' : ''}>${n} SKS (${n * 50} menit)</option>`
                   )
                   .join('')}
               </select>
             </div>
           </div>
 
+          <div class="grid-2" style="margin-bottom:0;">
+            <div class="field-group">
+              <label for="sesi-jam-mulai">Jam Buka / Mulai (WIB)</label>
+              <input type="time" id="sesi-jam-mulai" value="${escapeHtml(formJamMulai)}" required />
+            </div>
+            <div class="field-group">
+              <label for="sesi-jam-selesai">Jam Tutup / Selesai (WIB)</label>
+              <input type="time" id="sesi-jam-selesai" value="${escapeHtml(formJamSelesai)}" required />
+            </div>
+          </div>
+
           <div class="sks-duration-box">
             <div>
-              <span class="meta-line">Perhitungan Durasi Otomatis (1 SKS = 50 Menit)</span>
-              <strong id="sesi-durasi-label" class="tabular-nums text-cyan">${initSks} SKS × 50 menit = ${initDurasi} menit</strong>
+              <span class="meta-line">Durasi Jadwal Absensi</span>
+              <strong id="sesi-durasi-label" class="tabular-nums text-cyan">${formSks} SKS × 50 menit = ${formDurasi} menit</strong>
             </div>
             <div style="text-align:right;">
-              <span class="meta-line">Batas Jam Absen Selesai</span>
+              <span class="meta-line">Terbuka &amp; Tertutup Otomatis (WIB)</span>
               <strong id="sesi-batas-preview" class="tabular-nums">-</strong>
             </div>
           </div>
@@ -4244,15 +4643,17 @@ function renderBukaSesiView() {
               <input
                 type="number"
                 id="sesi-pertemuan"
-                min="${initNextPertemuan}"
+                min="${isEditingSesi ? 1 : initNextPertemuan}"
                 step="1"
                 inputmode="numeric"
-                value="${initNextPertemuan}"
+                value="${formPertemuan}"
                 required
               />
               <span id="sesi-pertemuan-hint" class="meta-line" style="display:block;margin-top:4px;">
                 ${
-                  initMaxPertemuan > 1
+                  isEditingSesi
+                    ? `Sedang mengedit Pertemuan ke-${formPertemuan} · Hindari nomor yang sudah dipakai sesi lain`
+                    : initMaxPertemuan > 1
                     ? `Pertemuan ke-1 s.d. ke-${initMaxPertemuan} sudah digunakan · Minimal berikutnya: Pertemuan ke-${initNextPertemuan}`
                     : initMaxPertemuan === 1
                     ? `Pertemuan ke-1 sudah digunakan · Minimal berikutnya: Pertemuan ke-2`
@@ -4278,23 +4679,32 @@ function renderBukaSesiView() {
             <div class="field-group">
               <label for="sesi-mode">Mode Perkuliahan</label>
               <select id="sesi-mode" required>
-                <option value="Luring">Luring (Tatap Muka)</option>
-                <option value="Daring">Daring (Tatap Muka Virtual)</option>
-                <option value="Hybrid">Hybrid (Luring &amp; Daring)</option>
+                <option value="Luring" ${formMode === 'Luring' ? 'selected' : ''}>Luring (Tatap Muka)</option>
+                <option value="Daring" ${formMode === 'Daring' ? 'selected' : ''}>Daring (Tatap Muka Virtual)</option>
+                <option value="Hybrid" ${formMode === 'Hybrid' ? 'selected' : ''}>Hybrid (Luring &amp; Daring)</option>
               </select>
             </div>
             <div class="field-group">
               <label for="sesi-link-daring">Tautan Pertemuan Daring (Opsional)</label>
-              <input type="url" id="sesi-link-daring" placeholder="https://zoom.us/... atau https://meet.google.com/..." />
+              <input type="url" id="sesi-link-daring" value="${escapeHtml(formLinkDaring)}" placeholder="https://zoom.us/... atau https://meet.google.com/..." />
             </div>
           </div>
 
           <div class="field-group">
-            <label for="sesi-batas">Batas Waktu Absen (Otomatis dari Tanggal + Jam Mulai + Durasi SKS)</label>
-            <input type="datetime-local" id="sesi-batas" required />
+            <label for="sesi-batas">Batas Waktu Tutup Lengkap (WIB · Sinkron dengan Jam Selesai)</label>
+            <input type="datetime-local" id="sesi-batas" value="${escapeHtml(formBatasValue)}" required />
           </div>
 
-          <button type="submit" id="btn-submit-buka-sesi" class="btn btn-primary btn-block" ${pjMatkulList.length === 0 ? 'disabled' : ''}>Simpan &amp; Aktifkan Absensi</button>
+          <div class="row-actions" style="${isEditingSesi ? 'justify-content:flex-end;' : ''}">
+            ${
+              isEditingSesi
+                ? '<button type="button" id="btn-buka-sesi-cancel-edit" class="btn btn-secondary">Batal Edit</button>'
+                : ''
+            }
+            <button type="submit" id="btn-submit-buka-sesi" class="btn btn-primary ${isEditingSesi ? '' : 'btn-block'}" ${pjMatkulList.length === 0 ? 'disabled' : ''}>
+              ${isEditingSesi ? 'Simpan Perubahan Sesi' : 'Simpan &amp; Aktifkan Absensi'}
+            </button>
+          </div>
         </form>
       </div>
 
@@ -4302,7 +4712,7 @@ function renderBukaSesiView() {
         <div class="card-header">
           <div>
             <h3>Daftar Sesi Mata Kuliah</h3>
-            <span class="meta-line">Terurut terbaru · Tanggal (DD/MM/YYYY), SKS, durasi, &amp; penanggung jawab mata kuliah</span>
+            <span class="meta-line">Sesi aktif di paling atas · Tanggal (DD/MM/YYYY), SKS, durasi, &amp; penanggung jawab mata kuliah</span>
           </div>
           <span class="status-tag tag-info tabular-nums">${filteredSesi.length}/${sortedSesi.length} Sesi</span>
         </div>
@@ -4331,11 +4741,15 @@ function renderBukaSesiView() {
                   ? `<tr><td colspan="5" class="text-center">${sortedSesi.length === 0 ? 'Belum ada sesi absensi.' : 'Tidak ada sesi mata kuliah yang cocok dengan pencarian.'}</td></tr>`
                   : filteredSesi
                       .map((s) => {
-                        const open = s.is_active && new Date(s.batas_waktu).getTime() > Date.now();
+                        const sched = getSessionScheduleState(s);
                         const sks = Number(s.sks || 2);
                         const dur = Number(s.durasi_menit || sks * 50);
-                        const rawDate = s.tanggal || getWibDateKey(new Date(s.created_at));
+                        const rawDate = s.tanggal || getWibDateKey(new Date(sched.startMs || s.created_at));
                         const pjMatkulDisp = resolveSessionPjMatkulName(s);
+                        const startHm = getWibTimeHm(sched.startMs);
+                        const endHm = getWibTimeHm(sched.endMs);
+                        const statusCls = sched.isOpen ? 'tag-success' : sched.isScheduled ? 'tag-warning' : 'tag-danger';
+                        const statusTxt = sched.isOpen ? 'Dibuka' : sched.isScheduled ? 'Terjadwal' : 'Ditutup';
                         return `
                           <tr>
                             <td>
@@ -4343,16 +4757,19 @@ function renderBukaSesiView() {
                               <div class="meta-line">${escapeHtml(s.dosen)} · Pert. ${s.pertemuan_ke}</div>
                             </td>
                             <td class="tabular-nums">
-                              <strong>${escapeHtml(formatDateDdMmYyyy(rawDate))}</strong>
-                              <div class="meta-line">${sks} SKS (${dur} mnt) · s.d. ${escapeHtml(formatWibShort(s.batas_waktu))}</div>
+                              <strong>${escapeHtml(formatDateDdMmYyyy(rawDate))} · ${escapeHtml(startHm)}–${escapeHtml(endHm)} WIB</strong>
+                              <div class="meta-line">${sks} SKS (${dur} mnt) · Tutup ${escapeHtml(formatWibShort(s.batas_waktu))}</div>
                             </td>
                             <td>
                               <strong>${escapeHtml(pjMatkulDisp)}</strong>
                               <div class="meta-line">Sesi: ${escapeHtml(s.pj_nama || '-')}</div>
                             </td>
-                            <td><span class="status-tag ${open ? 'tag-success' : 'tag-danger'}">${open ? 'Dibuka' : 'Ditutup'}</span></td>
+                            <td><span class="status-tag ${statusCls}">${statusTxt}</span></td>
                             <td>
                               <div class="row-actions">
+                                <button type="button" class="btn btn-secondary btn-sm btn-edit-sesi" data-id="${s.id}" title="Edit jadwal &amp; detail sesi">
+                                  Edit
+                                </button>
                                 <button type="button" class="btn btn-secondary btn-sm btn-toggle-sesi" data-id="${s.id}" data-active="${s.is_active}">
                                   ${s.is_active ? 'Tutup Sesi' : 'Aktifkan'}
                                 </button>
@@ -4382,16 +4799,60 @@ function renderBukaSesiView() {
     <div class="card glass-panel mt-4">
       <div class="card-header">
         <div>
-          <h3>Daftar Mata Kuliah</h3>
-          <span class="meta-line">Kelola daftar mata kuliah kelas · Klik Hapus untuk menghapus mata kuliah beserta sesinya jika salah input</span>
+          <h3>Daftar Mata Kuliah (Database Supabase)</h3>
+          <span class="meta-line">Kelola mata kuliah, dosen pengampu, PJ mata kuliah, dan jumlah SKS langsung ke tabel <code>mata_kuliah</code></span>
         </div>
         <span class="status-tag tag-info tabular-nums">${filteredCatalog.length}/${catalog.length} Mata Kuliah</span>
       </div>
+
+      ${
+        state.mode === 'supabase' && !state.hasMataKuliahTable
+          ? `<div class="alert-box alert-warning" style="margin-bottom:14px;">
+              <strong>Tabel <code>public.mata_kuliah</code> belum tersedia di Supabase.</strong>
+              <p style="margin:4px 0 0;">Jalankan skrip <code>supabase_schema.sql</code> terbaru di SQL Editor Supabase Anda agar data mata kuliah, dosen, PJ matkul, dan SKS tersimpan permanen di database.</p>
+            </div>`
+          : ''
+      }
+
+      <form id="form-katalog-matkul" class="payment-channel-box" style="margin-bottom:14px;">
+        <input type="hidden" id="katalog-edit-id" value="${escapeHtml(state.editingMatkulId || '')}" />
+        <div class="grid-2" style="margin-bottom:0;">
+          <div class="field-group">
+            <label for="katalog-matkul-nama">Nama Mata Kuliah</label>
+            <input type="text" id="katalog-matkul-nama" placeholder="Contoh: STRUKTUR DATA" required />
+          </div>
+          <div class="field-group">
+            <label for="katalog-matkul-dosen">Dosen Pengampu</label>
+            <input type="text" id="katalog-matkul-dosen" placeholder="Contoh: Rini Amalia S.Kom., M.M.S.I." required />
+          </div>
+        </div>
+        <div class="grid-2" style="margin-bottom:0;">
+          <div class="field-group">
+            <label for="katalog-matkul-pj">PJ Mata Kuliah</label>
+            <select id="katalog-matkul-pj">
+              ${renderPjMatkulSelectOptions()}
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="katalog-matkul-sks">Jumlah SKS (50 mnt/SKS)</label>
+            <select id="katalog-matkul-sks" required>
+              ${[1, 2, 3, 4, 5, 6]
+                .map((n) => `<option value="${n}" ${n === 2 ? 'selected' : ''}>${n} SKS (${n * 50} menit)</option>`)
+                .join('')}
+            </select>
+          </div>
+        </div>
+        <div class="row-actions" style="justify-content:flex-end;">
+          <button type="button" id="btn-katalog-cancel-edit" class="btn btn-secondary btn-sm hidden">Batal Edit</button>
+          <button type="submit" id="btn-katalog-submit" class="btn btn-primary btn-sm">Simpan ke Supabase</button>
+        </div>
+      </form>
+
       <div class="toolbar-filters">
         <input
           type="search"
           id="filter-katalog-matkul-search"
-          placeholder="Cari nama mata kuliah, dosen pengampu, atau SKS..."
+          placeholder="Cari nama mata kuliah, dosen pengampu, PJ matkul, atau SKS..."
           value="${escapeHtml(state.filters.katalogMatkulSearch || '')}"
         />
       </div>
@@ -4401,6 +4862,7 @@ function renderBukaSesiView() {
             <tr>
               <th>Nama Mata Kuliah</th>
               <th>Dosen Pengampu</th>
+              <th>PJ Mata Kuliah</th>
               <th>SKS &amp; Durasi</th>
               <th>Total Sesi</th>
               <th>Aksi</th>
@@ -4409,28 +4871,46 @@ function renderBukaSesiView() {
           <tbody>
             ${
               filteredCatalog.length === 0
-                ? `<tr><td colspan="5" class="text-center">${catalog.length === 0 ? 'Belum ada mata kuliah di daftar.' : 'Tidak ada mata kuliah yang cocok dengan pencarian.'}</td></tr>`
+                ? `<tr><td colspan="6" class="text-center">${catalog.length === 0 ? 'Belum ada mata kuliah di daftar.' : 'Tidak ada mata kuliah yang cocok dengan pencarian.'}</td></tr>`
                 : filteredCatalog
                     .map((m) => {
                       const sesiCount = state.sesiAbsensi.filter(
                         (s) => String(s.mata_kuliah || '').trim().toLowerCase() === m.mata_kuliah.trim().toLowerCase()
                       ).length;
                       const sks = Number(m.sks || 2);
+                      const pjDisp = m.pj_matkul_nama || '-';
                       return `
                         <tr>
                           <td><strong>${escapeHtml(m.mata_kuliah)}</strong></td>
                           <td>${escapeHtml(m.dosen)}</td>
+                          <td>${escapeHtml(pjDisp)}</td>
                           <td class="tabular-nums">${sks} SKS (${sks * 50} menit)</td>
                           <td class="tabular-nums">${sesiCount} Sesi</td>
                           <td>
-                            <button
-                              type="button"
-                              class="btn btn-danger-soft btn-sm btn-delete-matkul"
-                              data-matkul="${escapeHtml(m.mata_kuliah)}"
-                              title="Hapus mata kuliah ini"
-                            >
-                              Hapus
-                            </button>
+                            <div class="row-actions">
+                              <button
+                                type="button"
+                                class="btn btn-secondary btn-sm btn-edit-matkul"
+                                data-id="${escapeHtml(m.id || '')}"
+                                data-matkul="${escapeHtml(m.mata_kuliah)}"
+                                data-dosen="${escapeHtml(m.dosen)}"
+                                data-pj-id="${escapeHtml(m.pj_matkul_id || '')}"
+                                data-pj-nama="${escapeHtml(m.pj_matkul_nama || '')}"
+                                data-sks="${sks}"
+                                title="Edit mata kuliah ini"
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-danger-soft btn-sm btn-delete-matkul"
+                                data-id="${escapeHtml(m.id || '')}"
+                                data-matkul="${escapeHtml(m.mata_kuliah)}"
+                                title="Hapus mata kuliah ini"
+                              >
+                                Hapus
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       `;
@@ -4463,26 +4943,77 @@ function bindBukaSesiEvents() {
     }
   };
 
+  const updateSchedulePreviewLabels = (startDate, endDate, sksValue) => {
+    const durLabel = document.getElementById('sesi-durasi-label');
+    const previewLabel = document.getElementById('sesi-batas-preview');
+    if (!startDate || Number.isNaN(startDate.getTime()) || !endDate || Number.isNaN(endDate.getTime())) {
+      return;
+    }
+    const diffMins = Math.round((endDate.getTime() - startDate.getTime()) / 60000);
+    if (durLabel) {
+      if (diffMins <= 0) {
+        durLabel.textContent = 'Jam selesai harus lebih besar dari jam mulai';
+      } else if (diffMins === sksValue * 50) {
+        durLabel.textContent = `${sksValue} SKS × 50 menit = ${diffMins} menit`;
+      } else {
+        durLabel.textContent = `${diffMins} menit (Jadwal kustom · ${sksValue} SKS)`;
+      }
+    }
+    if (previewLabel) {
+      if (diffMins <= 0) {
+        previewLabel.textContent = 'Tidak valid';
+      } else {
+        previewLabel.textContent = `${formatDateDdMmYyyy(getWibDateKey(startDate))} · ${getWibTimeHm(startDate)} – ${getWibTimeHm(endDate)} WIB`;
+      }
+    }
+  };
+
   const recalcSesiDeadline = () => {
     const tgl = document.getElementById('sesi-tanggal')?.value;
     const jam = document.getElementById('sesi-jam-mulai')?.value;
     const sks = Number(document.getElementById('sesi-sks')?.value || 2);
     const durasi = sks * 50;
-    const durLabel = document.getElementById('sesi-durasi-label');
-    const previewLabel = document.getElementById('sesi-batas-preview');
     const batasInput = document.getElementById('sesi-batas');
+    const jamSelesaiInput = document.getElementById('sesi-jam-selesai');
 
-    if (durLabel) durLabel.textContent = `${sks} SKS × 50 menit = ${durasi} menit`;
     if (!tgl || !jam || !batasInput) return;
 
-    const start = new Date(`${tgl}T${jam}:00`);
+    const start = parseWibLocalDatetime(`${tgl}T${jam}`);
     if (Number.isNaN(start.getTime())) return;
     const end = new Date(start.getTime() + durasi * 60000);
-    const localIso = new Date(end.getTime() - end.getTimezoneOffset() * 60000)
-      .toISOString()
-      .slice(0, 16);
-    batasInput.value = localIso;
-    if (previewLabel) previewLabel.textContent = formatWibShort(end.toISOString());
+    batasInput.value = toWibDatetimeLocalValue(end);
+    if (jamSelesaiInput) jamSelesaiInput.value = getWibTimeHm(end);
+    updateSchedulePreviewLabels(start, end, sks);
+  };
+
+  const syncFromJamSelesai = () => {
+    const tgl = document.getElementById('sesi-tanggal')?.value;
+    const jamMulai = document.getElementById('sesi-jam-mulai')?.value;
+    const jamSelesai = document.getElementById('sesi-jam-selesai')?.value;
+    const sks = Number(document.getElementById('sesi-sks')?.value || 2);
+    const batasInput = document.getElementById('sesi-batas');
+    if (!tgl || !jamMulai || !jamSelesai || !batasInput) return;
+
+    const start = parseWibLocalDatetime(`${tgl}T${jamMulai}`);
+    const end = parseWibLocalDatetime(`${tgl}T${jamSelesai}`);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return;
+    batasInput.value = toWibDatetimeLocalValue(end);
+    updateSchedulePreviewLabels(start, end, sks);
+  };
+
+  const syncFromBatasInput = () => {
+    const tgl = document.getElementById('sesi-tanggal')?.value;
+    const jamMulai = document.getElementById('sesi-jam-mulai')?.value;
+    const sks = Number(document.getElementById('sesi-sks')?.value || 2);
+    const batasRaw = document.getElementById('sesi-batas')?.value;
+    const jamSelesaiInput = document.getElementById('sesi-jam-selesai');
+    if (!tgl || !jamMulai || !batasRaw) return;
+
+    const start = parseWibLocalDatetime(`${tgl}T${jamMulai}`);
+    const end = parseWibLocalDatetime(batasRaw);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return;
+    if (jamSelesaiInput) jamSelesaiInput.value = getWibTimeHm(end);
+    updateSchedulePreviewLabels(start, end, sks);
   };
 
   const syncDeletePresetBtn = (isCustom) => {
@@ -4497,29 +5028,44 @@ function bindBukaSesiEvents() {
     submitBtn.disabled = !hasPjMatkul || Boolean(pertemuanInvalid);
   };
 
+  const editingSesiId = document.getElementById('sesi-edit-id')?.value || '';
+
   const validatePertemuanInput = ({ autoSnap = false, showNotice = false } = {}) => {
     const input = document.getElementById('sesi-pertemuan');
     const errorEl = document.getElementById('sesi-pertemuan-error');
     const matkulName = document.getElementById('sesi-matkul')?.value || '';
-    const { maxPertemuan, minNextPertemuan, usedNumbers } = getMatkulPertemuanStats(matkulName);
+    const { maxPertemuan, minNextPertemuan, usedNumbers } = getMatkulPertemuanStats(
+      matkulName,
+      state.sesiAbsensi,
+      editingSesiId
+    );
     if (!input) return true;
 
-    input.min = String(minNextPertemuan);
+    const minAllowed = editingSesiId ? 1 : minNextPertemuan;
+    const snapValue = editingSesiId
+      ? (() => {
+          let cand = 1;
+          while (usedNumbers.includes(cand)) cand += 1;
+          return cand;
+        })()
+      : minNextPertemuan;
+
+    input.min = String(minAllowed);
     const raw = String(input.value || '').trim();
     const parsed = Number(raw);
-    const isEmptyOrNonInt = !raw || !/^\d+$/.test(raw) || !Number.isInteger(parsed);
+    const isEmptyOrNonInt = !raw || !/^\d+$/.test(raw) || !Number.isInteger(parsed) || parsed < 1;
     const isAlreadyUsed = !isEmptyOrNonInt && usedNumbers.includes(parsed);
-    const isBelowMin = !isEmptyOrNonInt && parsed < minNextPertemuan;
+    const isBelowMin = !editingSesiId && !isEmptyOrNonInt && parsed < minNextPertemuan;
 
     if (isEmptyOrNonInt || isAlreadyUsed || isBelowMin) {
       const errMsg = isEmptyOrNonInt
-        ? `Nomor pertemuan wajib berupa angka bulat minimal Pertemuan ke-${minNextPertemuan}.`
+        ? `Nomor pertemuan wajib berupa angka bulat minimal Pertemuan ke-${minAllowed}.`
         : isAlreadyUsed
-        ? `Pertemuan ke-${parsed} sudah pernah digunakan di database! Minimal berikutnya adalah Pertemuan ke-${minNextPertemuan}.`
+        ? `Pertemuan ke-${parsed} sudah pernah digunakan di database!`
         : `Pertemuan ke-${parsed} tidak dapat digunakan karena pertemuan tertinggi saat ini ke-${maxPertemuan}. Minimal berikutnya adalah Pertemuan ke-${minNextPertemuan}.`;
 
       if (autoSnap) {
-        input.value = String(minNextPertemuan);
+        input.value = String(snapValue);
         input.setCustomValidity('');
         input.style.borderColor = '';
         if (errorEl) {
@@ -4552,21 +5098,31 @@ function bindBukaSesiEvents() {
     return true;
   };
 
-  const syncPertemuanConstraint = (matkulName) => {
+  const syncPertemuanConstraint = (matkulName, { preserveValue = false } = {}) => {
     const input = document.getElementById('sesi-pertemuan');
     const hint = document.getElementById('sesi-pertemuan-hint');
-    const { maxPertemuan: maxP, minNextPertemuan: minNext } = getMatkulPertemuanStats(matkulName);
+    const { maxPertemuan: maxP, minNextPertemuan: minNext } = getMatkulPertemuanStats(
+      matkulName,
+      state.sesiAbsensi,
+      editingSesiId
+    );
     if (input) {
-      input.min = String(minNext);
-      input.value = String(minNext);
+      input.min = String(editingSesiId ? 1 : minNext);
+      if (!preserveValue) {
+        input.value = String(minNext);
+      }
     }
     if (hint) {
-      hint.textContent =
-        maxP > 1
-          ? `Pertemuan ke-1 s.d. ke-${maxP} sudah digunakan · Minimal berikutnya: Pertemuan ke-${minNext}`
-          : maxP === 1
-          ? `Pertemuan ke-1 sudah digunakan · Minimal berikutnya: Pertemuan ke-2`
-          : 'Belum ada pertemuan · Mulai dari Pertemuan ke-1';
+      if (editingSesiId && preserveValue) {
+        hint.textContent = `Sedang mengedit Pertemuan ke-${input?.value || minNext} · Hindari nomor yang sudah dipakai sesi lain`;
+      } else {
+        hint.textContent =
+          maxP > 1
+            ? `Pertemuan ke-1 s.d. ke-${maxP} sudah digunakan · Minimal berikutnya: Pertemuan ke-${minNext}`
+            : maxP === 1
+            ? `Pertemuan ke-1 sudah digunakan · Minimal berikutnya: Pertemuan ke-2`
+            : 'Belum ada pertemuan · Mulai dari Pertemuan ke-1';
+      }
     }
     validatePertemuanInput({ autoSnap: false, showNotice: false });
   };
@@ -4575,8 +5131,18 @@ function bindBukaSesiEvents() {
   const initialIsCustom = !presetEl || presetEl.value === 'custom';
   applyMatkulPresetLockState(initialIsCustom);
   syncDeletePresetBtn(initialIsCustom);
-  syncPertemuanConstraint(document.getElementById('sesi-matkul')?.value || '');
-  recalcSesiDeadline();
+  if (editingSesiId) {
+    syncPertemuanConstraint(document.getElementById('sesi-matkul')?.value || '', { preserveValue: true });
+    syncFromBatasInput();
+  } else {
+    syncPertemuanConstraint(document.getElementById('sesi-matkul')?.value || '');
+    recalcSesiDeadline();
+  }
+
+  document.getElementById('btn-buka-sesi-cancel-edit')?.addEventListener('click', () => {
+    state.filters.editingSesiId = '';
+    renderActiveTab();
+  });
 
   presetEl?.addEventListener('change', (e) => {
     const opt = e.target.selectedOptions[0];
@@ -4662,20 +5228,23 @@ function bindBukaSesiEvents() {
     const opt = presetEl?.selectedOptions?.[0];
     if (!opt || presetEl.value === 'custom') return;
     const matkul = opt.getAttribute('data-matkul') || '';
-    if (matkul) hapusMataKuliah(matkul);
+    const matkulId = opt.getAttribute('data-id') || '';
+    if (matkul) hapusMataKuliah(matkul, matkulId);
   });
 
   ['sesi-tanggal', 'sesi-jam-mulai', 'sesi-sks'].forEach((id) => {
     document.getElementById(id)?.addEventListener('change', recalcSesiDeadline);
   });
+  document.getElementById('sesi-jam-selesai')?.addEventListener('change', syncFromJamSelesai);
+  document.getElementById('sesi-batas')?.addEventListener('change', syncFromBatasInput);
 
   document.getElementById('form-buka-sesi')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const mata_kuliah = document.getElementById('sesi-matkul').value.trim();
     const dosen = document.getElementById('sesi-dosen').value.trim();
     const tanggal = document.getElementById('sesi-tanggal').value;
+    const jam_mulai = document.getElementById('sesi-jam-mulai').value;
     const sks = Number(document.getElementById('sesi-sks').value || 2);
-    const durasi_menit = sks * 50;
     const pertemuan_ke = Number(document.getElementById('sesi-pertemuan').value);
 
     if (!validatePertemuanInput({ autoSnap: true, showNotice: true })) {
@@ -4701,6 +5270,19 @@ function bindBukaSesiEvents() {
     const mode_kuliah = document.getElementById('sesi-mode')?.value || 'Luring';
     const link_daring = document.getElementById('sesi-link-daring')?.value.trim() || '';
     const batasRaw = document.getElementById('sesi-batas').value;
+    const startDate = parseWibLocalDatetime(`${tanggal}T${jam_mulai}`);
+    const endDate = parseWibLocalDatetime(batasRaw);
+
+    if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime())) {
+      showToast('Tanggal, jam mulai, atau jam selesai tidak valid.', 'warning');
+      return;
+    }
+    if (endDate.getTime() <= startDate.getTime()) {
+      showToast('Jam selesai / batas waktu absen harus lebih besar dari jam mulai.', 'warning');
+      document.getElementById('sesi-jam-selesai')?.focus();
+      return;
+    }
+    const durasi_menit = Math.max(1, Math.round((endDate.getTime() - startDate.getTime()) / 60000));
 
     const submitBtn = document.getElementById('btn-submit-buka-sesi');
     if (submitBtn) {
@@ -4722,16 +5304,19 @@ function bindBukaSesiEvents() {
         latestSessions = local.sesi_absensi || [];
       }
 
-      const dbStats = getMatkulPertemuanStats(mata_kuliah, latestSessions);
-      if (
-        !Number.isInteger(pertemuan_ke) ||
-        dbStats.usedNumbers.includes(pertemuan_ke) ||
-        pertemuan_ke < dbStats.minNextPertemuan
-      ) {
+      const dbStats = getMatkulPertemuanStats(mata_kuliah, latestSessions, editingSesiId);
+      const invalidPertemuan = editingSesiId
+        ? !Number.isInteger(pertemuan_ke) || pertemuan_ke < 1 || dbStats.usedNumbers.includes(pertemuan_ke)
+        : !Number.isInteger(pertemuan_ke) ||
+          dbStats.usedNumbers.includes(pertemuan_ke) ||
+          pertemuan_ke < dbStats.minNextPertemuan;
+      if (invalidPertemuan) {
         await db.loadAll();
         syncPertemuanConstraint(mata_kuliah);
         showToast(
-          `Ditolak database: Pertemuan ke-${pertemuan_ke} untuk "${mata_kuliah}" sudah digunakan atau lebih kecil dari pertemuan terakhir (ke-${dbStats.maxPertemuan}). Minimal berikutnya: Pertemuan ke-${dbStats.minNextPertemuan}.`,
+          editingSesiId
+            ? `Ditolak database: Pertemuan ke-${pertemuan_ke} untuk "${mata_kuliah}" sudah digunakan oleh sesi lain.`
+            : `Ditolak database: Pertemuan ke-${pertemuan_ke} untuk "${mata_kuliah}" sudah digunakan atau lebih kecil dari pertemuan terakhir (ke-${dbStats.maxPertemuan}). Minimal berikutnya: Pertemuan ke-${dbStats.minNextPertemuan}.`,
           'danger'
         );
         document.getElementById('sesi-pertemuan')?.focus();
@@ -4739,14 +5324,54 @@ function bindBukaSesiEvents() {
       }
 
       unhideMatkulInCatalog(mata_kuliah);
+      try {
+        await upsertMataKuliahRecord({
+          mata_kuliah,
+          dosen,
+          pj_matkul_id: pjMatkulId,
+          pj_matkul_nama: pjMatkulNama,
+          sks,
+        });
+      } catch (matkulErr) {
+        console.warn('Sinkronisasi tabel mata_kuliah dilewati:', matkulErr);
+      }
+
+      if (editingSesiId) {
+        await db.update('sesi_absensi', editingSesiId, {
+          mata_kuliah,
+          dosen,
+          pertemuan_ke,
+          tanggal,
+          jam_mulai,
+          mulai_waktu: startDate.toISOString(),
+          sks,
+          durasi_menit,
+          batas_waktu: endDate.toISOString(),
+          pj_matkul_id: pjMatkulId,
+          pj_matkul_nama: pjMatkulNama,
+          mode_kuliah,
+          link_daring,
+        });
+        state.filters.editingSesiId = '';
+        await db.loadAll();
+        showToast(
+          `Perubahan sesi ${mata_kuliah} (Pert. ${pertemuan_ke}) disimpan · Jadwal ${getWibTimeHm(startDate)}–${getWibTimeHm(endDate)} WIB.`,
+          'success'
+        );
+        renderActiveTab();
+        return;
+      }
+
       await db.insert('sesi_absensi', {
         mata_kuliah,
         dosen,
         pertemuan_ke,
         tanggal,
+        jam_mulai,
+        mulai_waktu: startDate.toISOString(),
         sks,
         durasi_menit,
-        batas_waktu: new Date(batasRaw).toISOString(),
+        batas_waktu: endDate.toISOString(),
         pj_id: pjId,
         pj_nama: pjNama,
         pj_matkul_id: pjMatkulId,
@@ -4757,8 +5382,11 @@ function bindBukaSesiEvents() {
         is_active: true,
       });
       await db.loadAll();
+      const isFutureScheduled = startDate.getTime() > Date.now();
       showToast(
-        `Sesi ${mata_kuliah} (${mode_kuliah} · ${sks} SKS) · PJ Matkul: ${pjMatkulNama} · PJ Sesi: ${pjNama} dibuka!`,
+        isFutureScheduled
+          ? `Sesi ${mata_kuliah} (${mode_kuliah}) dijadwalkan ${formatDateDdMmYyyy(tanggal)} pukul ${getWibTimeHm(startDate)}–${getWibTimeHm(endDate)} WIB. Absensi akan terbuka & tertutup otomatis!`
+          : `Sesi ${mata_kuliah} (${mode_kuliah}) dibuka s.d. ${getWibTimeHm(endDate)} WIB dan akan tertutup otomatis!`,
         'success'
       );
       renderActiveTab();
@@ -4775,14 +5403,26 @@ function bindBukaSesiEvents() {
           'danger'
         );
       } else {
-        showToast(errMsg || 'Gagal membuka sesi absensi.', 'danger');
+        showToast(errMsg || 'Gagal menyimpan sesi absensi.', 'danger');
       }
     } finally {
       if (submitBtn) {
-        submitBtn.textContent = 'Simpan & Aktifkan Absensi';
+        submitBtn.textContent = editingSesiId ? 'Simpan Perubahan Sesi' : 'Simpan & Aktifkan Absensi';
         validatePertemuanInput({ autoSnap: false, showNotice: false });
       }
     }
+  });
+
+  document.querySelectorAll('.btn-edit-sesi').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.getAttribute('data-id') || '';
+      if (!id) return;
+      state.filters.editingSesiId = id;
+      renderActiveTab();
+      const formCard = document.getElementById('form-buka-sesi')?.closest('.card');
+      formCard?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      document.getElementById('sesi-jam-mulai')?.focus();
+    });
   });
 
   document.querySelectorAll('.btn-toggle-sesi').forEach((btn) => {
@@ -4805,14 +5445,118 @@ function bindBukaSesiEvents() {
       const id = btn.getAttribute('data-id');
       const matkul = btn.getAttribute('data-matkul') || 'mata kuliah ini';
       const pertemuan = btn.getAttribute('data-pertemuan') || '';
+      if (state.filters.editingSesiId === id) {
+        state.filters.editingSesiId = '';
+      }
       hapusSesiMataKuliah(id, matkul, pertemuan);
+    });
+  });
+
+  const resetKatalogForm = () => {
+    const idEl = document.getElementById('katalog-edit-id');
+    const namaEl = document.getElementById('katalog-matkul-nama');
+    const dosenEl = document.getElementById('katalog-matkul-dosen');
+    const sksEl = document.getElementById('katalog-matkul-sks');
+    const cancelBtn = document.getElementById('btn-katalog-cancel-edit');
+    const submitBtn = document.getElementById('btn-katalog-submit');
+    state.filters.editingMatkulId = '';
+    if (idEl) idEl.value = '';
+    if (namaEl) namaEl.value = '';
+    if (dosenEl) dosenEl.value = '';
+    if (sksEl) sksEl.value = '2';
+    if (cancelBtn) cancelBtn.classList.add('hidden');
+    if (submitBtn) submitBtn.textContent = 'Simpan ke Supabase';
+  };
+
+  document.getElementById('btn-katalog-cancel-edit')?.addEventListener('click', resetKatalogForm);
+
+  document.getElementById('form-katalog-matkul')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (state.mode === 'supabase' && !state.hasMataKuliahTable) {
+      showToast(
+        'Tabel mata_kuliah belum ada di Supabase. Jalankan skrip supabase_schema.sql terbaru terlebih dahulu.',
+        'warning'
+      );
+      return;
+    }
+    const id = document.getElementById('katalog-edit-id')?.value || '';
+    const mata_kuliah = document.getElementById('katalog-matkul-nama')?.value.trim() || '';
+    const dosen = document.getElementById('katalog-matkul-dosen')?.value.trim() || '';
+    const sks = Number(document.getElementById('katalog-matkul-sks')?.value || 2);
+    const pjSelect = document.getElementById('katalog-matkul-pj');
+    const pjId = pjSelect?.value || '';
+    const pjProfile = state.profiles.find((p) => p.id === pjId && p.role === 'pj_matkul');
+    const pjNama = pjProfile?.nama_lengkap || '';
+
+    const btn = document.getElementById('btn-katalog-submit');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Menyimpan...';
+    }
+    try {
+      await upsertMataKuliahRecord({
+        id,
+        mata_kuliah,
+        dosen,
+        pj_matkul_id: pjProfile?.id || null,
+        pj_matkul_nama: pjNama,
+        sks,
+      });
+      await db.loadAll();
+      showToast(`Data mata kuliah "${mata_kuliah}" berhasil disimpan.`, 'success');
+      renderActiveTab();
+    } catch (err) {
+      showToast(err.message || 'Gagal menyimpan mata kuliah.', 'danger');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Simpan ke Supabase';
+      }
+    }
+  });
+
+  document.querySelectorAll('.btn-edit-matkul').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.getAttribute('data-id') || '';
+      const matkul = btn.getAttribute('data-matkul') || '';
+      const dosen = btn.getAttribute('data-dosen') || '';
+      const pjId = btn.getAttribute('data-pj-id') || '';
+      const pjNama = btn.getAttribute('data-pj-nama') || '';
+      const sks = btn.getAttribute('data-sks') || '2';
+
+      const idEl = document.getElementById('katalog-edit-id');
+      const namaEl = document.getElementById('katalog-matkul-nama');
+      const dosenEl = document.getElementById('katalog-matkul-dosen');
+      const pjEl = document.getElementById('katalog-matkul-pj');
+      const sksEl = document.getElementById('katalog-matkul-sks');
+      const cancelBtn = document.getElementById('btn-katalog-cancel-edit');
+      const submitBtn = document.getElementById('btn-katalog-submit');
+
+      if (idEl) idEl.value = id;
+      if (namaEl) namaEl.value = matkul;
+      if (dosenEl) dosenEl.value = dosen;
+      if (sksEl) sksEl.value = sks;
+      if (pjEl) {
+        if (pjId && Array.from(pjEl.options).some((o) => o.value === pjId)) {
+          pjEl.value = pjId;
+        } else if (pjNama) {
+          const match = Array.from(pjEl.options).find(
+            (o) => (o.getAttribute('data-nama') || '').toLowerCase() === pjNama.toLowerCase()
+          );
+          if (match) pjEl.value = match.value;
+        }
+      }
+      if (cancelBtn) cancelBtn.classList.remove('hidden');
+      if (submitBtn) submitBtn.textContent = 'Perbarui Mata Kuliah';
+      namaEl?.focus();
     });
   });
 
   document.querySelectorAll('.btn-delete-matkul').forEach((btn) => {
     btn.addEventListener('click', () => {
       const matkul = btn.getAttribute('data-matkul') || '';
-      if (matkul) hapusMataKuliah(matkul);
+      const matkulId = btn.getAttribute('data-id') || '';
+      if (matkul) hapusMataKuliah(matkul, matkulId);
     });
   });
 
@@ -4856,7 +5600,7 @@ function openConfirmDeleteModal({ title = 'Konfirmasi Penghapusan', subtitle = '
   modal.classList.remove('hidden');
 }
 
-function hapusMataKuliah(namaMatkul) {
+function hapusMataKuliah(namaMatkul, matkulId = '') {
   const targetName = String(namaMatkul || '').trim();
   if (!targetName) return;
 
@@ -4865,11 +5609,16 @@ function hapusMataKuliah(namaMatkul) {
   );
   const sesiIds = matchingSesi.map((s) => s.id);
   const relatedAbsenCount = state.absensi.filter((a) => sesiIds.includes(a.sesi_id)).length;
+  const matchingCatalogRows = state.mataKuliah.filter(
+    (m) =>
+      (matkulId && m.id === matkulId) ||
+      String(m.mata_kuliah || '').trim().toLowerCase() === targetName.toLowerCase()
+  );
 
   const message =
     sesiIds.length > 0
       ? `Apakah Anda yakin ingin menghapus mata kuliah "${targetName}"? Tindakan ini juga akan menghapus ${sesiIds.length} sesi perkuliahan${relatedAbsenCount > 0 ? ` dan ${relatedAbsenCount} data absensi terkait` : ''} di database.`
-      : `Apakah Anda yakin ingin menghapus "${targetName}" dari daftar pilihan mata kuliah?`;
+      : `Apakah Anda yakin ingin menghapus "${targetName}" dari daftar mata kuliah?`;
 
   openConfirmDeleteModal({
     title: 'Hapus Mata Kuliah',
@@ -4898,6 +5647,27 @@ function hapusMataKuliah(namaMatkul) {
             for (const sid of sesiIds) {
               await db.remove('sesi_absensi', sid);
             }
+          }
+        }
+
+        if (state.mode === 'supabase' && state.supabase && state.hasMataKuliahTable) {
+          const catalogIds = matchingCatalogRows.map((m) => m.id).filter(Boolean);
+          if (catalogIds.length > 0) {
+            const { error: mkErr } = await state.supabase
+              .from('mata_kuliah')
+              .delete()
+              .in('id', catalogIds);
+            if (mkErr) throw mkErr;
+          } else {
+            const { error: mkErr } = await state.supabase
+              .from('mata_kuliah')
+              .delete()
+              .ilike('mata_kuliah', targetName);
+            if (mkErr) throw mkErr;
+          }
+        } else if (state.mode === 'local') {
+          for (const row of matchingCatalogRows) {
+            if (row.id) await db.remove('mata_kuliah', row.id);
           }
         }
 

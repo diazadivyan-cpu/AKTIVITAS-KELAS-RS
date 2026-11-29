@@ -6,7 +6,7 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
-    base: '/AKTIVITAS-KELAS-RS/',
+    base: '/',
     plugins: [
       react(),
       tailwindcss(),

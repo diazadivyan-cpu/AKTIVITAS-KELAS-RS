@@ -60,6 +60,8 @@ CREATE TABLE IF NOT EXISTS public.sesi_absensi (
   dosen TEXT NOT NULL,
   pertemuan_ke INTEGER NOT NULL CHECK (pertemuan_ke >= 1),
   tanggal DATE NOT NULL DEFAULT CURRENT_DATE,
+  jam_mulai TEXT DEFAULT '',
+  mulai_waktu TIMESTAMPTZ,
   sks INTEGER NOT NULL DEFAULT 2 CHECK (sks >= 1),
   durasi_menit INTEGER NOT NULL DEFAULT 100 CHECK (durasi_menit >= 1),
   batas_waktu TIMESTAMPTZ NOT NULL,
@@ -75,6 +77,8 @@ CREATE TABLE IF NOT EXISTS public.sesi_absensi (
 );
 
 ALTER TABLE public.sesi_absensi ADD COLUMN IF NOT EXISTS tanggal DATE NOT NULL DEFAULT CURRENT_DATE;
+ALTER TABLE public.sesi_absensi ADD COLUMN IF NOT EXISTS jam_mulai TEXT DEFAULT '';
+ALTER TABLE public.sesi_absensi ADD COLUMN IF NOT EXISTS mulai_waktu TIMESTAMPTZ;
 ALTER TABLE public.sesi_absensi ADD COLUMN IF NOT EXISTS sks INTEGER NOT NULL DEFAULT 2;
 ALTER TABLE public.sesi_absensi ADD COLUMN IF NOT EXISTS durasi_menit INTEGER NOT NULL DEFAULT 100;
 ALTER TABLE public.sesi_absensi ADD COLUMN IF NOT EXISTS pj_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL;
@@ -246,6 +250,38 @@ CREATE TABLE IF NOT EXISTS public.pemberitahuan (
 );
 
 -- ============================================================================
+-- 10. TABEL MATA KULIAH (Katalog Mata Kuliah, Dosen, PJ Matkul, & Jumlah SKS)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.mata_kuliah (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  mata_kuliah TEXT NOT NULL,
+  dosen TEXT NOT NULL,
+  pj_matkul_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  pj_matkul_nama TEXT DEFAULT '',
+  sks INTEGER NOT NULL DEFAULT 2 CHECK (sks >= 1 AND sks <= 6),
+  created_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.mata_kuliah ADD COLUMN IF NOT EXISTS mata_kuliah TEXT;
+ALTER TABLE public.mata_kuliah ADD COLUMN IF NOT EXISTS dosen TEXT;
+ALTER TABLE public.mata_kuliah ADD COLUMN IF NOT EXISTS pj_matkul_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL;
+ALTER TABLE public.mata_kuliah ADD COLUMN IF NOT EXISTS pj_matkul_nama TEXT DEFAULT '';
+ALTER TABLE public.mata_kuliah ADD COLUMN IF NOT EXISTS sks INTEGER NOT NULL DEFAULT 2;
+ALTER TABLE public.mata_kuliah ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL;
+ALTER TABLE public.mata_kuliah ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+DO $$
+BEGIN
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_mata_kuliah_nama_unique
+    ON public.mata_kuliah (LOWER(BTRIM(mata_kuliah)));
+EXCEPTION
+  WHEN others THEN
+    NULL;
+END $$;
+
+-- ============================================================================
 -- INDEKS PERFORMA QUERY
 -- ============================================================================
 CREATE INDEX IF NOT EXISTS idx_absensi_sesi ON public.absensi(sesi_id);
@@ -253,6 +289,7 @@ CREATE INDEX IF NOT EXISTS idx_absensi_user ON public.absensi(user_id);
 CREATE INDEX IF NOT EXISTS idx_iuran_user ON public.iuran_kas(user_id);
 CREATE INDEX IF NOT EXISTS idx_transaksi_tanggal ON public.transaksi_kas(tanggal DESC);
 CREATE INDEX IF NOT EXISTS idx_pemberitahuan_user ON public.pemberitahuan(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mata_kuliah_pj ON public.mata_kuliah(pj_matkul_id);
 
 -- ============================================================================
 -- TRIGGER AUTO-UPDATE TIMESTAMP
@@ -280,6 +317,11 @@ CREATE TRIGGER trg_pengaturan_updated
   BEFORE UPDATE ON public.pengaturan_kelas
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
+DROP TRIGGER IF EXISTS trg_mata_kuliah_updated ON public.mata_kuliah;
+CREATE TRIGGER trg_mata_kuliah_updated
+  BEFORE UPDATE ON public.mata_kuliah
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
 -- ============================================================================
 -- KONFIGURASI ROW LEVEL SECURITY (RLS)
 -- Catatan: Aplikasi ini menggunakan autentikasi username/password buatan Admin
@@ -296,6 +338,7 @@ ALTER TABLE public.iuran_kas ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.transaksi_kas ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.laporan_kendala ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.pemberitahuan ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.mata_kuliah ENABLE ROW LEVEL SECURITY;
 
 DO $$
 DECLARE
@@ -310,7 +353,8 @@ BEGIN
     'iuran_kas',
     'transaksi_kas',
     'laporan_kendala',
-    'pemberitahuan'
+    'pemberitahuan',
+    'mata_kuliah'
   ]
   LOOP
     EXECUTE format('DROP POLICY IF EXISTS "Allow app full access on %I" ON public.%I;', t, t);
@@ -382,3 +426,15 @@ VALUES
 ON CONFLICT (username) DO UPDATE
 SET password = EXCLUDED.password,
     role = EXCLUDED.role;
+
+-- Bersihkan data mata kuliah dummy/contoh jika sebelumnya pernah dimasukkan
+DELETE FROM public.mata_kuliah
+WHERE LOWER(BTRIM(mata_kuliah)) IN (
+  'pemrograman web lanjut',
+  'basis data terdistribusi',
+  'rekayasa perangkat lunak',
+  'jaringan komputer',
+  'kecerdasan buatan',
+  'sistem operasi',
+  'struktur data'
+);
